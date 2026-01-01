@@ -1,6 +1,8 @@
 <script lang="ts">
 	import { tempUploadStore } from '$lib/store';
 	import { goto } from '$app/navigation';
+	import * as api from '$lib/api';
+	import type { ColumnDef } from '$lib/types';
 
 	let isDragging = $state(false);
 	let isUploading = $state(false);
@@ -10,6 +12,14 @@
 		if (!files || files.length === 0) return;
 
 		const file = files[0];
+
+		// Validate file size (10MB limit)
+		const maxSize = 10 * 1024 * 1024; // 10MB
+		if (file.size > maxSize) {
+			errorMessage = 'Ukuran file terlalu besar. Maksimal 10MB.';
+			return;
+		}
+
 		if (!file.name.match(/\.(xlsx|xls|csv)$/i)) {
 			errorMessage = 'Format file tidak didukung. Harap upload file Excel (.xlsx, .xls) atau CSV.';
 			return;
@@ -18,29 +28,37 @@
 		isUploading = true;
 		errorMessage = '';
 
-		const formData = new FormData();
-		formData.append('file', file);
-
 		try {
-			const response = await fetch('/api/parse', {
+			// Step 1: Upload to backend API
+			const uploadResponse = await api.uploadDataSource(file);
+			const dataSourceId = uploadResponse.data_source_id;
+
+			// Step 2: Still use local /api/parse to get column types (for quick feedback)
+			// This keeps column detection client-side for faster UX
+			const formData = new FormData();
+			formData.append('file', file);
+
+			const parseResponse = await fetch('/api/parse', {
 				method: 'POST',
 				body: formData
 			});
 
-			if (!response.ok) {
-				const errorData = await response.json();
+			if (!parseResponse.ok) {
+				const errorData = await parseResponse.json();
 				throw new Error(errorData.message || 'Gagal memproses file.');
 			}
 
-			const result = await response.json();
-			
-			// Store in temp store and redirect to Create page for verification
+			const parseResult = await parseResponse.json();
+
+			// Step 3: Store in temp store with data_source_id
 			tempUploadStore.set({
-				headers: result.headers, // Now contains types
-				rows: result.rows
+				dataSourceId,
+				headers: parseResult.headers as ColumnDef[], // Contains auto-detected types
+				rows: parseResult.rows
 			});
 
-			goto('/create');
+			// Step 4: Redirect to Create page with data_source_id as query param
+			goto(`/create?data_source_id=${dataSourceId}`);
 		} catch (err: any) {
 			console.error(err);
 			errorMessage = err.message || 'Terjadi kesalahan saat upload.';

@@ -1,71 +1,111 @@
 import { writable, get } from "svelte/store";
-import { browser } from "$app/environment";
 import type { ReportData, ColumnDef } from "./types";
+import * as api from "./api";
 
-const STORAGE_KEY = "umkm_reports_list";
-
-// Helper to generate ID
-function generateId(): string {
-  return (
-    Math.random().toString(36).substring(2, 15) +
-    Math.random().toString(36).substring(2, 15)
-  );
-}
-
+/**
+ * Store for managing reports with backend integration
+ * Syncs to API endpoints instead of localStorage
+ */
 function createReportsStore() {
-  const stored = browser ? localStorage.getItem(STORAGE_KEY) : null;
-  console.log("Store init: stored data length:", stored?.length || 0);
-  const initial: ReportData[] = stored ? JSON.parse(stored) : [];
-  console.log("Store init: parsed reports count:", initial.length);
-
-  const { subscribe, set, update } = writable<ReportData[]>(initial);
-
-  function save(data: ReportData[]) {
-    if (browser) localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
-    set(data);
-  }
+  const { subscribe, set, update } = writable<ReportData[]>([]);
 
   return {
     subscribe,
-    addReport: (report: Omit<ReportData, "id" | "createdAt">) => {
-      let newId = "";
-      update((reports) => {
-        newId = generateId();
-        const newReport: ReportData = {
-          ...report,
-          id: newId,
-          createdAt: Date.now(),
-        };
-        const newReports = [newReport, ...reports];
-        save(newReports);
-        return newReports;
-      });
-      return newId;
+
+    /**
+     * Initialize store by fetching reports from backend
+     * Call this on app startup
+     */
+    fetchReports: async () => {
+      try {
+        const response = await api.listReports();
+        // Handle both { data: [...] } and direct [...] response formats
+        const reportsData = Array.isArray(response) ? response : (response.data || []);
+        const reports: ReportData[] = reportsData.map((report: any) => ({
+          id: report.id,
+          tenantId: report.tenant_id,
+          dataSourceId: report.data_source_id,
+          createdAt: new Date(report.created_at || Date.now()).getTime(),
+          title: report.title,
+          period: report.period,
+          headers: [], // Will be populated when editing
+          rows: [], // Will be populated when editing
+        }));
+        set(reports);
+        return reports;
+      } catch (err) {
+        console.error("Failed to fetch reports:", err);
+        throw err;
+      }
     },
-    updateReport: (id: string, partial: Partial<ReportData>) => {
+
+    /**
+     * Add a new report to the store after creation on backend
+     */
+    addReport: (report: ReportData) => {
+      update((reports) => [report, ...reports]);
+      return report.id;
+    },
+
+    /**
+     * Update report metadata (title, period, config)
+     * Syncs to backend via PUT request
+     */
+    updateReport: async (id: string | number, partial: Partial<ReportData>) => {
+      // Update local store immediately (optimistic update)
       update((reports) => {
-        const newReports = reports.map((r) =>
+        return reports.map((r) =>
           r.id === id ? { ...r, ...partial } : r
         );
-        save(newReports);
-        return newReports;
       });
+
+      // Sync to backend
+      try {
+        await api.updateReport(Number(id), {
+          title: partial.title,
+          period: partial.period,
+          config: partial.summary ? { summary: partial.summary } : {},
+        });
+      } catch (err) {
+        console.error("Failed to sync report update:", err);
+        // Optionally roll back local state on failure
+        throw err;
+      }
     },
-    deleteReport: (id: string) => {
-      update((reports) => {
-        const newReports = reports.filter((r) => r.id !== id);
-        save(newReports);
-        return newReports;
-      });
+
+    /**
+     * Delete a report from store and backend
+     */
+    deleteReport: async (id: string | number) => {
+      const numId = Number(id);
+
+      // Sync to backend first
+      try {
+        await api.deleteReport(numId);
+      } catch (err) {
+        console.error("Failed to delete report on backend:", err);
+        throw err;
+      }
+
+      // Remove from local store
+      update((reports) => reports.filter((r) => r.id !== id));
     },
-    getReport: (id: string) => {
+
+    /**
+     * Get a report from the store
+     */
+    getReport: (id: string | number) => {
       const reports = get({ subscribe });
       return reports.find((r) => r.id === id);
     },
-    // Row operations within a specific report
-    addRow: (reportId: string) => {
+
+    /**
+     * Add an empty row to a report
+     * This updates local store; sync to backend is handled by syncReport
+     */
+    addRow: (reportId: string | number) => {
       update((reports) => {
-        const newReports = reports.map((r) => {
+        return reports.map((r) => {
           if (r.id === reportId) {
             const newRow: Record<string, any> = {};
             r.headers.forEach((h) => (newRow[h.id] = ""));
@@ -73,25 +113,29 @@ function createReportsStore() {
           }
           return r;
         });
-        save(newReports);
-        return newReports;
       });
     },
-    addRowWithData: (reportId: string, rowData: Record<string, any>) => {
+
+    /**
+     * Add a row with data to a report
+     */
+    addRowWithData: (reportId: string | number, rowData: Record<string, any>) => {
       update((reports) => {
-        const newReports = reports.map((r) => {
+        return reports.map((r) => {
           if (r.id === reportId) {
             return { ...r, rows: [...r.rows, rowData] };
           }
           return r;
         });
-        save(newReports);
-        return newReports;
       });
     },
-    deleteRow: (reportId: string, rowIndex: number) => {
+
+    /**
+     * Delete a row from a report
+     */
+    deleteRow: (reportId: string | number, rowIndex: number) => {
       update((reports) => {
-        const newReports = reports.map((r) => {
+        return reports.map((r) => {
           if (r.id === reportId) {
             const newRows = [...r.rows];
             newRows.splice(rowIndex, 1);
@@ -99,17 +143,19 @@ function createReportsStore() {
           }
           return r;
         });
-        save(newReports);
-        return newReports;
       });
     },
+
+    /**
+     * Update a specific row in a report
+     */
     updateRow: (
-      reportId: string,
+      reportId: string | number,
       rowIndex: number,
       rowData: Record<string, any>
     ) => {
       update((reports) => {
-        const newReports = reports.map((r) => {
+        return reports.map((r) => {
           if (r.id === reportId) {
             const newRows = [...r.rows];
             newRows[rowIndex] = rowData;
@@ -117,17 +163,43 @@ function createReportsStore() {
           }
           return r;
         });
-        save(newReports);
-        return newReports;
       });
+    },
+
+    /**
+     * Sync all changes for a report to the backend
+     * Call this after making row changes or metadata updates
+     */
+    syncReport: async (reportId: string | number) => {
+      const report = get({ subscribe })?.find((r) => r.id === reportId);
+      if (!report) throw new Error("Report not found");
+
+      try {
+        await api.updateReport(Number(reportId), {
+          title: report.title,
+          period: report.period,
+          config: {
+            headers: report.headers,
+            widgets: report.widgets || [],
+          },
+          rows: report.rows,
+        });
+      } catch (err) {
+        console.error("Failed to sync report to backend:", err);
+        throw err;
+      }
     },
   };
 }
 
 export const reportsStore = createReportsStore();
 
-// Temporary store for passing data from Upload to Create page
+/**
+ * Temporary store for passing data from Upload to Create page
+ * Stores the data_source_id and parsed headers/rows from upload
+ */
 export const tempUploadStore = writable<{
-  headers: string[];
+  dataSourceId: number;
+  headers: ColumnDef[];
   rows: any[];
 } | null>(null);

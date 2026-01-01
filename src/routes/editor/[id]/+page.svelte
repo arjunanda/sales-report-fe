@@ -3,12 +3,19 @@
 	import { reportsStore } from '$lib/store';
 	import { goto } from '$app/navigation';
 	import * as XLSX from 'xlsx';
+	import * as api from '$lib/api';
 	import type { ReportData, ReportWidget, WidgetType } from '$lib/types';
 
-	// We use a local state that we sync with the store
-	let report = $state<ReportData | undefined>(undefined);
+	interface PageData {
+		report: ReportData;
+		aggregatedData: { count: number; total_sales: number };
+	}
+
+	let data = $page.data as PageData;
+	let report = $state<ReportData>(data.report);
 	let isGeneratingPdf = $state(false);
-	let isLoaded = $state(false);
+	let isDeleting = $state(false);
+	let errorMessage = $state('');
 
 	// Modal State (Row Editor)
 	let showModal = $state(false);
@@ -19,29 +26,17 @@
 	let showWidgetModal = $state(false);
 	let editingWidgets = $state<ReportWidget[]>([]);
 
-	// Sync logic
-	$effect(() => {
-		const id = $page.params.id;
-		const allReports = $reportsStore;
-		
-		if (allReports.length > 0 || isLoaded) {
-			const found = allReports.find(r => r.id === id);
-			if (found) {
-				report = JSON.parse(JSON.stringify(found)); // Deep copy
-				isLoaded = true;
-			} else {
-				if (typeof window !== 'undefined') goto('/');
-			}
-		}
-	});
-
 	function saveMetadata() {
-		if (report && $page.params.id) {
-			reportsStore.updateReport($page.params.id, {
+		if (!report) return;
+		try {
+			reportsStore.updateReport(report.id, {
 				title: report.title,
 				period: report.period,
 				widgets: report.widgets
 			});
+		} catch (err) {
+			console.error('Failed to save metadata:', err);
+			errorMessage = 'Gagal menyimpan perubahan. Silakan coba lagi.';
 		}
 	}
 
@@ -62,21 +57,36 @@
 	}
 
 	function saveRow() {
-		const id = $page.params.id;
-		if (!report || !id) return;
-		
+		if (!report) return;
+
 		if (editingRowIndex !== null) {
-			reportsStore.updateRow(id, editingRowIndex, editingRowData);
+			reportsStore.updateRow(report.id, editingRowIndex, editingRowData);
 		} else {
-			reportsStore.addRowWithData(id, editingRowData);
+			reportsStore.addRowWithData(report.id, editingRowData);
 		}
+
+		// Sync to backend
+		try {
+			reportsStore.syncReport(report.id);
+		} catch (err) {
+			console.error('Failed to sync row changes:', err);
+			errorMessage = 'Perubahan baris disimpan lokal, tetapi gagal sinkronisasi ke server.';
+		}
+
 		showModal = false;
 	}
 
 	function deleteRow(index: number) {
-		const id = $page.params.id;
-		if (id && confirm('Hapus baris ini?')) {
-			reportsStore.deleteRow(id, index);
+		if (!report || !confirm('Hapus baris ini?')) return;
+
+		reportsStore.deleteRow(report.id, index);
+
+		// Sync to backend
+		try {
+			reportsStore.syncReport(report.id);
+		} catch (err) {
+			console.error('Failed to sync row deletion:', err);
+			errorMessage = 'Penghapusan baris disimpan lokal, tetapi gagal sinkronisasi ke server.';
 		}
 	}
 
@@ -112,17 +122,17 @@
 	function calculateWidgetValue(widget: ReportWidget) {
 		if (!report) return '-';
 		if (widget.type === 'status') return widget.value || '-';
-		
+
 		const column = report.headers.find(h => h.id === widget.columnId);
 		if (!column) return '-';
 
 		const values = report.rows.map(r => Number(r[column.id])).filter(v => !isNaN(v));
-		
+
 		if (widget.type === 'total') {
 			const sum = values.reduce((a, b) => a + b, 0);
 			return formatValue(sum, column.type);
 		}
-		
+
 		if (widget.type === 'average') {
 			if (values.length === 0) return '0';
 			const avg = values.reduce((a, b) => a + b, 0) / values.length;
@@ -140,34 +150,11 @@
 	async function exportPDF() {
 		if (!report) return;
 		isGeneratingPdf = true;
+		errorMessage = '';
+
 		try {
-			const payload = {
-				title: report.title,
-				period: report.period,
-				headers: report.headers.map(h => h.label),
-				widgets: report.widgets?.map(w => ({
-					label: w.label,
-					value: calculateWidgetValue(w),
-					type: w.type
-				})) || [],
-				rows: report.rows.map(row => {
-					const mappedRow: Record<string, any> = {};
-					report!.headers.forEach(h => {
-						mappedRow[h.label] = row[h.id];
-					});
-					return mappedRow;
-				})
-			};
-
-			const response = await fetch('/api/pdf', {
-				method: 'POST',
-				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify(payload)
-			});
-
-			if (!response.ok) throw new Error('Gagal membuat PDF');
-
-			const blob = await response.blob();
+			// Use backend PDF endpoint
+			const blob = await api.downloadPDFReport(Number(report.id));
 			const url = window.URL.createObjectURL(blob);
 			const a = document.createElement('a');
 			a.href = url;
@@ -175,9 +162,10 @@
 			document.body.appendChild(a);
 			a.click();
 			document.body.removeChild(a);
-		} catch (error) {
-			console.error(error);
-			alert('Gagal membuat PDF. Coba lagi.');
+			window.URL.revokeObjectURL(url);
+		} catch (err: any) {
+			console.error('Failed to generate PDF:', err);
+			errorMessage = err.message || 'Gagal membuat PDF. Silakan coba lagi.';
 		} finally {
 			isGeneratingPdf = false;
 		}
@@ -239,6 +227,13 @@
 </script>
 
 <div class="min-h-screen bg-gray-100 flex flex-col">
+	<!-- Error Message -->
+	{#if errorMessage}
+		<div class="bg-red-50 border-b border-red-200 text-red-700 px-4 py-3" role="alert">
+			<span class="block sm:inline">{errorMessage}</span>
+		</div>
+	{/if}
+
 	<!-- Top Bar -->
 	<header class="bg-white shadow-sm z-10 sticky top-0">
 		<div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-4 flex flex-col sm:flex-row items-center justify-between gap-4">

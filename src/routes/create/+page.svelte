@@ -2,22 +2,44 @@
 	import { reportsStore, tempUploadStore } from '$lib/store';
 	import { goto } from '$app/navigation';
 	import { onMount } from 'svelte';
-	import type { ColumnDef } from '$lib/types';
+	import { page } from '$app/stores';
+	import * as api from '$lib/api';
+	import type { ColumnDef, ReportData } from '$lib/types';
 
 	let headers = $state<ColumnDef[]>([]);
 	let newHeaderName = $state('');
 	let newHeaderType = $state<'text' | 'number' | 'date' | 'currency'>('text');
 	let parsedRows: any[] = [];
+	let isCreating = $state(false);
+	let errorMessage = $state('');
+	let dataSourceId = $state<number | null>(null);
+	let tenantId = $state<number | null>(null);
 
 	onMount(() => {
-		// Check for temp data from upload
+		// Get tenant from localStorage
+		const storedTenant = localStorage.getItem('tenant');
+		if (storedTenant) {
+			const tenant = JSON.parse(storedTenant);
+			tenantId = tenant.id;
+		}
+
+		// Get data_source_id from URL query params first
+		const params = new URLSearchParams($page.url.search);
+		const paramDataSourceId = params.get('data_source_id') ? parseInt(params.get('data_source_id')!, 10) : null;
+		if (paramDataSourceId) {
+			dataSourceId = paramDataSourceId;
+		}
+
+		// Check for temp data from upload (priority source for dataSourceId)
 		tempUploadStore.subscribe(data => {
 			if (data) {
-				// Map simple headers to ColumnDef if coming from upload (though API now returns ColumnDef, let's be safe)
+				// Use dataSourceId from tempUploadStore as it's the fresh one from upload
+				if (data.dataSourceId) {
+					dataSourceId = data.dataSourceId;
+				}
 				headers = data.headers.map((h: any) => {
 					return h;
 				});
-
 				parsedRows = data.rows;
 				// Clear temp store
 				tempUploadStore.set(null);
@@ -28,7 +50,7 @@
 	function addHeader() {
 		if (newHeaderName.trim()) {
 			headers = [...headers, {
-				id: newHeaderName.trim(), // simple ID generation
+				id: newHeaderName.trim(),
 				label: newHeaderName.trim(),
 				type: newHeaderType
 			}];
@@ -41,22 +63,60 @@
 		headers = headers.filter((_, i) => i !== index);
 	}
 
-	function createReport() {
+	async function createReport() {
 		if (headers.length === 0) return;
 
-		// Create new report and get ID
-		const newId = reportsStore.addReport({
-			title: 'Laporan Baru',
-			period: '',
-			headers: headers,
-			rows: parsedRows.length > 0 ? parsedRows : [],
-			widgets: [
-				{ id: 'w1', type: 'count', label: 'Total Transaksi' },
-				{ id: 'w2', type: 'status', label: 'Status Laporan', value: 'Draft' }
-			]
-		});
+		isCreating = true;
+		errorMessage = '';
 
-		goto(`/editor/${newId}`);
+		try {
+			// Build payload - always include tenant_id
+			const payload: any = {
+				title: 'Laporan Baru',
+				period: '',
+				tenant_id: tenantId || 0,
+				config: {
+					headers: headers
+				}
+			};
+
+			if (dataSourceId) {
+				payload.data_source_id = dataSourceId;
+			}
+
+			// Call backend API to create report
+			const backendReport = await api.createReport(payload);
+
+			// Add to local store
+			const report: ReportData = {
+				id: backendReport.id,
+				tenantId: backendReport.tenant_id,
+				dataSourceId: backendReport.data_source_id,
+				createdAt: new Date(backendReport.created_at || Date.now()).getTime(),
+				title: backendReport.title,
+				period: backendReport.period,
+				headers: headers,
+				rows: parsedRows.length > 0 ? parsedRows : [],
+				widgets: [
+					{ id: 'w1', type: 'count', label: 'Total Transaksi' },
+					{ id: 'w2', type: 'status', label: 'Status Laporan', value: 'Draft' }
+				]
+			};
+
+			reportsStore.addReport(report);
+
+			// Sync rows to backend if any
+			if (parsedRows.length > 0) {
+				await reportsStore.syncReport(backendReport.id);
+			}
+
+			// Navigate to editor with backend-assigned ID
+			goto(`/editor/${backendReport.id}`);
+		} catch (err: any) {
+			console.error('Failed to create report:', err);
+			errorMessage = err.message || 'Gagal membuat laporan. Silakan coba lagi.';
+			isCreating = false;
+		}
 	}
 
 	function handleKeydown(e: KeyboardEvent) {
@@ -75,6 +135,12 @@
 					Sesuaikan nama dan tipe kolom untuk laporan Anda.
 				</p>
 			</div>
+
+			{#if errorMessage}
+				<div class="mb-4 bg-red-50 border border-red-200 text-red-700 px-4 py-3 rounded relative" role="alert">
+					<span class="block sm:inline">{errorMessage}</span>
+				</div>
+			{/if}
 
 			<div class="space-y-6">
 				<!-- Input Area -->
@@ -162,16 +228,17 @@
 				<div class="flex justify-end pt-6 border-t">
 					<button
 						onclick={() => goto('/')}
-						class="mr-4 px-4 py-2 border border-gray-300 rounded-md text-sm font-medium text-gray-700 hover:bg-gray-50 focus:outline-none"
+						disabled={isCreating}
+						class="mr-4 px-4 py-2 border border-gray-300 rounded-md text-sm font-medium text-gray-700 hover:bg-gray-50 focus:outline-none disabled:opacity-50"
 					>
 						Batal
 					</button>
 					<button
 						onclick={createReport}
-						disabled={headers.length === 0}
+						disabled={headers.length === 0 || isCreating}
 						class="px-6 py-2 border border-transparent rounded-md shadow-sm text-sm font-medium text-white bg-green-600 hover:bg-green-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-green-500 disabled:opacity-50 disabled:cursor-not-allowed"
 					>
-						Simpan & Lanjutkan &rarr;
+						{isCreating ? 'Membuat...' : 'Simpan & Lanjutkan →'}
 					</button>
 				</div>
 			</div>
